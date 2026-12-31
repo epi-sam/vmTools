@@ -776,6 +776,10 @@ SLT <- R6::R6Class(
 
          private$msg_sometimes("   removing ", symlink_full)
 
+         # check the logs before deleting the symlink - if one is broken, the user can
+         # fix it and try again
+         private$handler_prepare_logs(path_real)
+
          # Log only if the unlink succeeds (linux-style &&: act, then record the act)
          removed <- tryCatch(
             link_remove(symlink_full)
@@ -965,6 +969,9 @@ SLT <- R6::R6Class(
             "   removing dangling symlink (shortcut): ", path_link, " (target folder missing: ", target_leaf, ")"
             , always_message = TRUE
          )
+
+         # the version folder is gone and its log with it - prepare the central log only
+         private$handler_prepare_logs(version_path = NULL)
 
          # act, then record the act
          removed <- tryCatch(
@@ -1425,6 +1432,8 @@ SLT <- R6::R6Class(
             private$write_new_central_log(fpath, log_schema)
          } else {
             dt_log <- private$read_central_log(fpath, log_schema)
+            # Safely write first 'create' row if it doesn't exist
+            dt_log <- private$make_central_log_creation_entry(dt_log)
             private$csv_writer(dt_log, fpath, row.names = FALSE)
          }
       },
@@ -2266,7 +2275,7 @@ SLT <- R6::R6Class(
 
       #  Handle pre-mark operation validations and updates
       #
-      #  Mostly all `mark`, `create` and `delete` public functions should invoke this.
+      #  Mostly all `mark`, `unmark`, `create` and `delete` public functions should invoke this.
       #  - This invokes the Symlink Tool's `state machine`, only allowing one symlink type per version_name folder.
       #  - resets DYNAMIC private fields
       #  - updates DYNAMIC private fields
@@ -2274,15 +2283,25 @@ SLT <- R6::R6Class(
       #  @param version_name (chr) version_name folder to mark
       #  @param user_entry (named list) User-supplied log entry
       #  @param roots (named list) All user-defined `root`s defined at instantiation
+      #  @param check_n_symlinks (lgl: default TRUE) Stop if the version has more
+      #    than one symlink? FALSE for e.g. unmarking.
       #
       #  @return (none) Machine-state updates only
       #
       #
       #
-      handler_pre_mark = function(version_name, user_entry, roots = private$DICT$ROOTS){
+      handler_pre_mark = function(
+         version_name
+         , user_entry
+         , roots            = private$DICT$ROOTS
+         , check_n_symlinks = TRUE
+      ){
          # validate inputs
          assert_scalar(version_name)
+         # assert_named_list() accepts NULL, but every log row needs a comment
+         if(is.null(user_entry)) stop("user_entry is NULL. Give a comment for the log, e.g. list(comment = \"best model so far\")")
          assert_named_list(user_entry)
+         checkmate::assert_flag(check_n_symlinks)
          private$assert_schema_vs_user_entry(user_entry)
          for(user_entry_item in user_entry) assert_scalar_not_empty(user_entry_item)
 
@@ -2292,12 +2311,14 @@ SLT <- R6::R6Class(
          # enforce one symlink per version_name
          # we do this to ensure users haven't hand-made symlinks
          # of the same form we expect to use with this tool
-         for(root in roots){
-            private$assert_n_symlinks(root         = root,
-                                      version_name = version_name,
-                                      n_sym        = 1L,
-                                      symlink_type = "all",
-                                      allow_fewer  = TRUE)
+         if (check_n_symlinks) {
+            for(root in roots){
+               private$assert_n_symlinks(root         = root,
+                                         version_name = version_name,
+                                         n_sym        = 1L,
+                                         symlink_type = "all",
+                                         allow_fewer  = TRUE)
+            }
          }
 
          # clear out any logging cruft from prior mark/create/delete operations
@@ -2441,6 +2462,52 @@ SLT <- R6::R6Class(
       },
 
 
+      #  Prepare all logs for a new row, before changing a symlink
+      #
+      #  If we change a symlink and then can't log it, the log will be wrong and
+      #  calling the tool again will not repair it. Before
+      #  making/removing/updating a symlink, first assert we can log it. This
+      #  hanlder should run the steps that `append_to_log()` and
+      #  `append_to_central_log()` use: read the log, then write it back.
+      #
+      #  Stops if a log can't be read as a table, or if we can't write to its
+      #  folder. Uses tool defaults for `schema_repair = TRUE/FALSE`.
+      #
+      #  Like the append, this can change the files:
+      #  - creates a missing log
+      #  - moves a log from the version folder into its 'logs' subfolder
+      #  - adds a 'create' row if the log has no rows
+      #  - repairs the log column schema (if `schema_repair = TRUE`)
+      #
+      #  @param version_path (chr: default NULL) path to a version_name folder.
+      #    Use NULL if the folder is gone, to prepare the central log only
+      #
+      #  @return (NULL) invisibly. The error gives the path of the log to fix
+      handler_prepare_logs = function(version_path = NULL){
+         if (!is.null(version_path)) {
+            tryCatch(
+               private$write_expected_log(version_path)
+               , error = function(e) stop(
+                  "Cannot read or write the version log: ", clean_path(version_path, private$DICT$log_path)
+                  , "\nStopped before changing its symlink. Fix the log, then try again.\n", conditionMessage(e)
+                  , call. = FALSE
+               )
+            )
+         }
+
+         fpath_central <- private$DICT$LOG_CENTRAL$path
+         tryCatch(
+            private$write_expected_central_log(fpath_central)
+            , error = function(e) stop(
+               "Cannot read or write the central log: ", fpath_central
+               , "\nStopped before changing a symlink. Fix the log, then try again.\n", conditionMessage(e)
+               , call. = FALSE
+            )
+         )
+
+         return(invisible(NULL))
+      },
+
       #  Prepare the slot a mark needs, before anything else is changed
       #
       #  `mark()` demotes the version's other links first (e.g. a `keep`), then
@@ -2449,6 +2516,9 @@ SLT <- R6::R6Class(
       #  at all. So the slot is prepared up front, once per root:
       #  - a real folder in the slot stops the mark before anything changes
       #    (e.g. the user created a real folder called 'best')
+      #  - so does a log that we can't write to: the central log, or the log of the
+      #    version being marked. `remove_one_symlink()` checks the log of the
+      #    previous `best` or `latest` later
       #  - a dangling link in the slot is removed and logged (auto comment only;
       #    the user's comment goes on the promote row that follows)
       #  - a live link is left alone for the normal mark path to handle
@@ -2462,6 +2532,10 @@ SLT <- R6::R6Class(
          assert_scalar(version_path)
          path_symlink <- private$make_symlink_path(version_path, symlink_type)
          private$assert_symlink_slot_free(path_symlink, version_name = basename(version_path), symlink_type = symlink_type)
+
+         # check the logs before demoting anything - if the mark fails later, the
+         # previous best is already demoted
+         private$handler_prepare_logs(version_path)
 
          info <- link_resolve(path_symlink)
          if (info$is_link && info$is_dangling) {
@@ -3228,7 +3302,14 @@ SLT <- R6::R6Class(
       unmark = function(version_name, user_entry){
          on.exit(private$handler_reset_dynamic_fields(field_types = "symlink_registry"), add = TRUE)
 
-         private$handler_reconcile_symlink_registry()
+         # check the entry before deleting a symlink. Do this first, because the next
+         # step can delete a dangling link
+         # - check_n_symlinks = FALSE since this may be required for an over-marked folder
+         private$handler_pre_mark(
+            version_name       = version_name
+            , user_entry       = user_entry
+            , check_n_symlinks = FALSE
+         )
 
          # guard: edge case - a dangling link passed by its own name has no version to resolve to
          if (private$remove_dangling_link_by_name(version_name, user_entry)) return(invisible(NULL))

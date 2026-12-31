@@ -1,3 +1,25 @@
+# vmTools 2.2.0
+
+## Breaking against 2.1.0
+
+- `unmark()` now stops if `comment` is empty, as `mark()` does. Previously it
+  accepted `comment = ""`.
+- `mark()`, `unmark()` and `delete_version_folders()` now stop if `user_entry` is
+  `NULL`. Previously they wrote a log row with no comment.
+
+## Bug Fixes
+
+- `unmark()` now checks `user_entry` before it deletes a symlink. Previously it
+  deleted the symlink first, so after a mistake in `user_entry` (e.g. a
+  misspelled field name) the version log never got its `demote_<type>` row.
+  Calling `unmark()` again did not add it.
+- `mark()` and `unmark()` now check that they can write to the logs before they
+  change a symlink. If not, they stop and name the log to fix.
+- If this bug left a log without its `demote_<type>` row, mark the version again
+  and then unmark it.
+
+
+
 # vmTools 2.1.0
 
 The tool now runs on Linux, macOS and Windows without admin rights, and a
