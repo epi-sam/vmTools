@@ -4,10 +4,14 @@
 \alias{assert_named_list}
 \title{Assert an object is a list with named elements}
 \usage{
-assert_named_list(x)
+assert_named_list(x, x_name = deparse(substitute(x)))
 }
 \arguments{
 \item{x}{(list) List to check}
+
+\item{x_name}{(chr) Name used in error messages. Defaults to the
+expression passed as \code{x}; wrappers forward their own so the caller's name
+survives the extra call frame.}
 }
 \value{
 (none) stop if assertion fails
@@ -15,6 +19,7 @@ assert_named_list(x)
 \description{
 Stops if:
 \itemize{
+\item{x is NULL}
 \item{x is not a list}
 \item{x is a data.frame}
 \item{x has no names}

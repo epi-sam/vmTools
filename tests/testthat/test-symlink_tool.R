@@ -495,7 +495,7 @@ test_that("unmark() keeps the symlink when it cannot log the demotion",
              expect_error(slt_fu$unmark(version_name = v1, user_entry = list(coment = "typo")), regexp = "user_entry names")
              expect_error(slt_fu$unmark(version_name = v1, user_entry = list(comment = c("a", "b"))), regexp = "length 1")
              expect_error(slt_fu$unmark(version_name = v1, user_entry = list(comment = "")), regexp = "empty")
-             expect_error(slt_fu$unmark(version_name = v1, user_entry = NULL), regexp = "user_entry is NULL")
+             expect_error(slt_fu$unmark(version_name = v1, user_entry = NULL), regexp = "user_entry must be a named list")
              expect_true(vmTools:::path_is_link(path_best))
 
              # the corrected call logs the demotion, so there is no discrepancy to report
@@ -516,7 +516,7 @@ test_that("unmark() keeps the symlink when it cannot log the demotion",
                 expect_identical(last_action(fpath_clog), "demote_best")
              }
 
-             # --- a dangling link is logged in the central log only
+             # --- log a dangling link in the central log only
              suppressMessages(slt_fu$mark_best(version_name = v1, user_entry = list(comment = "setup")))
              unlink(clean_path(roots_fu[["root_a"]], v1), recursive = TRUE)   # by hand, behind the tool's back
              with_damaged_log(fpath_clog, suppressMessages(expect_error(slt_fu$unmark(version_name = v1, user_entry = entry_ok), regexp = basename(fpath_clog))))
@@ -544,7 +544,7 @@ test_that("unmark() removes every symlink of a version that has more than one",
              expect_identical(sum(vmTools:::link_list(root_ms)$is_link), 0L)
           })
 
-test_that("mark() keeps the previous best when it cannot log the promotion",
+test_that("mark() changes no symlink when it cannot log the promotion",
           {
              root_fm    <- make_test_root("slt_failed_mark")
              roots_fm   <- list(root_a = clean_path(root_fm, "a"))
@@ -562,23 +562,81 @@ test_that("mark() keeps the previous best when it cannot log the promotion",
              last_action  <- function(version_name) utils::tail(data.table::fread(fpath_vlog(version_name))$action, 1)
              for (version_name in c(v1, v2)) suppressMessages(slt_fm$make_new_version_folder(version_name = version_name))
              suppressMessages(slt_fm$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+             suppressMessages(slt_fm$mark_latest(version_name = v2, user_entry = list(comment = "setup")))
 
              # --- an entry the tool rejects
-             expect_error(slt_fm$mark_best(version_name = v2, user_entry = NULL), regexp = "user_entry is NULL")
+             expect_error(slt_fm$mark_best(version_name = v2, user_entry = NULL), regexp = "user_entry must be a named list")
              expect_identical(slt_fm$roundup_best()$version_name, v1)
 
              # damage each log the mark writes to: v2 (promoted), v1 (demoted), central
              for (fpath_log in c(fpath_vlog(v2), fpath_vlog(v1), fpath_clog)) {
                 with_damaged_log(fpath_log, expect_error(slt_fm$mark_best(version_name = v2, user_entry = list(comment = "new best")), regexp = basename(fpath_log)))
                 expect_identical(slt_fm$roundup_best()$version_name, v1)
+                expect_identical(slt_fm$roundup_latest()$version_name, v2)
                 expect_identical(last_action(v1), "promote_best")
-                expect_identical(last_action(v2), "create")
+                expect_identical(last_action(v2), "promote_latest")
              }
 
              suppressMessages(slt_fm$mark_best(version_name = v2, user_entry = list(comment = "new best")))
              expect_identical(slt_fm$roundup_best()$version_name, v2)
              expect_identical(last_action(v1), "demote_best")
              expect_identical(last_action(v2), "promote_best")
+          })
+
+test_that("mark() rebuilds the previous best's empty log under that version's own name",
+          {
+             root_rl    <- make_test_root("slt_rebuilt_log")
+             on.exit(unlink(root_rl, recursive = TRUE), add = TRUE)
+             slt_rl     <- suppressMessages(SLT$new(root_list = list(root_a = root_rl), central_log_root = root_rl))
+             v1         <- "1990_01_01"
+             v2         <- "1990_01_02"
+             fpath_vlog <- clean_path(root_rl, v1, slt_rl$return_dictionaries()$log_path)
+             for (version_name in c(v1, v2)) suppressMessages(slt_rl$make_new_version_folder(version_name = version_name))
+             log_header <- readLines(fpath_vlog, n = 1)
+
+             empty_log <- list(
+                missing       = function() unlink(fpath_vlog)
+                , zero_byte   = function() file.create(fpath_vlog)
+                , header_only = function() writeLines(log_header, fpath_vlog)
+             )
+             for (log_state in names(empty_log)) {
+                suppressMessages(slt_rl$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+                empty_log[[log_state]]()
+                suppressMessages(slt_rl$mark_best(version_name = v2, user_entry = list(comment = "new best")))
+                dt_log <- data.table::fread(fpath_vlog)
+                expect_identical(dt_log$action, c("create", "demote_best"), info = log_state)
+                expect_identical(dt_log$version_name, c(v1, v1), info = log_state)
+                expect_identical(dt_log$version_path, rep(clean_path(root_rl, v1), 2), info = log_state)
+             }
+          })
+
+test_that("make_reports() lists a damaged log and does not crash",
+          {
+             root_dl  <- make_test_root("slt_damaged_log")
+             on.exit(unlink(root_dl, recursive = TRUE), add = TRUE)
+             slt_dl   <- suppressMessages(SLT$new(root_list = list(root_a = root_dl), central_log_root = root_dl))
+             v1         <- "1990_01_01"
+             fpath_vlog <- clean_path(root_dl, v1, slt_dl$return_dictionaries()$log_path)
+             fpath_disc <- clean_path(root_dl, slt_dl$return_dictionaries()$report_fnames$discrepancies)
+             suppressMessages(slt_dl$make_new_version_folder(version_name = v1))
+             suppressMessages(slt_dl$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+             log_lines  <- readLines(fpath_vlog)
+
+             # name the folder each time, so the user knows which log to repair
+             damaged_logs <- list(blank = "", garbage = "not a log", garbage_with_rows = c("a,b", "1,2"))
+             for (damaged_lines in damaged_logs) {
+                writeLines(damaged_lines, fpath_vlog)
+                expect_no_error(suppressMessages(slt_dl$make_reports()))
+                expect_identical(
+                   data.table::fread(fpath_disc)[discrepancy == "log file has no readable rows", dir_name]
+                   , clean_path(root_dl, v1)
+                )
+             }
+
+             # repair the log, and the report goes away
+             writeLines(log_lines, fpath_vlog)
+             suppressMessages(slt_dl$make_reports())
+             expect_false(file.exists(fpath_disc))
           })
 
 # Dangling links --------------------------------------------------------------

@@ -1216,11 +1216,14 @@ SLT <- R6::R6Class(
 
       #  Write a log creation row IF the log is empty
       #
+      #  @param version_path (chr) path to a version_name folder
       #  @param dt_log (data.table) log data.table
-      #  @param version_name (chr) version_name in format 'YYYY_MM_DD.VV' default private$DYNAMIC$LOG$version_name
+      #  @param version_name (chr) version_name in format 'YYYY_MM_DD.VV'. Defaults
+      #    to the folder's name, since a mark can also write the log of the
+      #    version it demotes
       #
       #  @return (data.table) log data.table with creation row if it was empty
-      ensure_log_creation_entry = function(version_path, dt_log, version_name = private$DYNAMIC$LOG$version_name){
+      ensure_log_creation_entry = function(version_path, dt_log, version_name = basename(version_path)){
          if(is.na(version_name)) stop("version_name not set - check how you've initialized the version_name, if at all")
          # This will not rewrite the first log line if only that row was deleted - that's misleading
          if(nrow(dt_log) == 0) {
@@ -1340,7 +1343,8 @@ SLT <- R6::R6Class(
          dt_log <- private$read_log_file(fpath, log_schema)
 
          # safely correct a null log, if found (all dim == 0, i.e. zero-byte file)
-         dt_log <- private$correct_null_log(dirname(fpath), dt_log)
+         # - the log is in the version folder's 'logs' subfolder, so go up two levels
+         dt_log <- private$correct_null_log(dirname(dirname(fpath)), dt_log)
          dt_log <- private$repair_log_schema(dt_log, log_schema = log_schema)
          private$assert_data_schema(dt_log, data_types = log_schema)
          return(dt_log)
@@ -1607,6 +1611,8 @@ SLT <- R6::R6Class(
       #  @return (data.table) a data.table with the last row of each log
       query_logs_last_row = function(log_list){
          dt_query <- data.table::rbindlist(lapply(log_list, function(x) utils::tail(x, 1)), fill = TRUE)
+         # a damaged log can lack the columns that we sort and filter on
+         dt_query <- private$repair_log_schema(dt_query, allow_schema_repair = TRUE)
          setorderv(dt_query, private$DICT$log_sort_varname)
          return(dt_query)
       },
@@ -2132,7 +2138,9 @@ SLT <- R6::R6Class(
          log$vars_missing <- log_fields_missing
          log$vars_extra <- log_fields_extra
 
-         return(log[nchar(log$vars_missing) > 0 | nchar(log$vars_extra) > 0, ])
+         # find the rows outside of `[`, because a damaged log can have a column named `log`
+         has_schema_diffs <- nchar(log$vars_missing) > 0 | nchar(log$vars_extra) > 0
+         return(log[has_schema_diffs, ])
       },
 
       #  Report discrepancies for any reason you can think a symlink or log is inaccurate
@@ -2168,6 +2176,16 @@ SLT <- R6::R6Class(
          tool_symlink_no_log                <- names(tool_symlink_has_log[tool_symlink_has_log == FALSE])
          dirs_tool_symlink_no_logs_dt       <- folder_dt[dir_name_resolved %in% tool_symlink_no_log, .N, by = .(dir_name_resolved)][N > 0]
          discrepant_dt_tool_symlink_no_logs <- private$make_report_schema_for_discrepant_paths(dirs_tool_symlink_no_logs_dt, "tool_symlink has no logs")
+
+         # Log file that exists without readable rows, e.g. a blank or garbage file (dir_name only)
+         version_paths             <- unique(folder_dt$dir_name_resolved)
+         version_paths             <- version_paths[file.exists(file.path(version_paths, private$DICT$log_path))]
+         log_has_rows              <- vapply(version_paths, FUN.VALUE = logical(1), FUN = function(path){
+            log <- private$try_query_log(path, verbose = FALSE)
+            return(any(names(private$DICT$log_schema) %in% names(log)) && nrow(log) > 0)
+         })
+         dirs_log_no_rows_dt       <- data.table(dir_name_resolved = version_paths[!log_has_rows])
+         discrepant_dt_log_no_rows <- private$make_report_schema_for_discrepant_paths(dirs_log_no_rows_dt, "log file has no readable rows")
 
          # Multiple symlinks to the same folder (dir_name only)
          dirs_multiple_symlinks_dt   <- folder_dt[is_symlink == TRUE, .(dir_name, .N), by = dir_name_resolved][N > 1][, .(dir_name, N)]
@@ -2226,6 +2244,7 @@ SLT <- R6::R6Class(
          discrepancy_report_dt <- rbindlist(
             list(
                discrepant_dt_tool_symlink_no_logs = discrepant_dt_tool_symlink_no_logs
+               , discrepant_dt_log_no_rows        = discrepant_dt_log_no_rows
                , discrepant_dt_dangling           = discrepant_dt_dangling
                , discrepant_dt_non_tool_symlinks  = discrepant_dt_non_tool_symlinks
                , discrepant_dt_reserved_name      = discrepant_dt_reserved_name
@@ -2298,8 +2317,6 @@ SLT <- R6::R6Class(
       ){
          # validate inputs
          assert_scalar(version_name)
-         # assert_named_list() accepts NULL, but every log row needs a comment
-         if(is.null(user_entry)) stop("user_entry is NULL. Give a comment for the log, e.g. list(comment = \"best model so far\")")
          assert_named_list(user_entry)
          checkmate::assert_flag(check_n_symlinks)
          private$assert_schema_vs_user_entry(user_entry)
@@ -2467,10 +2484,10 @@ SLT <- R6::R6Class(
       #  If we change a symlink and then can't log it, the log will be wrong and
       #  calling the tool again will not repair it. Before
       #  making/removing/updating a symlink, first assert we can log it. This
-      #  hanlder should run the steps that `append_to_log()` and
+      #  handler should run the steps that `append_to_log()` and
       #  `append_to_central_log()` use: read the log, then write it back.
       #
-      #  Stops if a log can't be read as a table, or if we can't write to its
+      #  Stops if we can't read a log as a table, or if we can't write to its
       #  folder. Uses tool defaults for `schema_repair = TRUE/FALSE`.
       #
       #  Like the append, this can change the files:
@@ -2516,9 +2533,8 @@ SLT <- R6::R6Class(
       #  at all. So the slot is prepared up front, once per root:
       #  - a real folder in the slot stops the mark before anything changes
       #    (e.g. the user created a real folder called 'best')
-      #  - so does a log that we can't write to: the central log, or the log of the
-      #    version being marked. `remove_one_symlink()` checks the log of the
-      #    previous `best` or `latest` later
+      #  - so does a log that we can't write to: the central log, the log of the
+      #    version we are marking, or the log of the previous `best` or `latest`
       #  - a dangling link in the slot is removed and logged (auto comment only;
       #    the user's comment goes on the promote row that follows)
       #  - a live link is left alone for the normal mark path to handle
@@ -2533,8 +2549,8 @@ SLT <- R6::R6Class(
          path_symlink <- private$make_symlink_path(version_path, symlink_type)
          private$assert_symlink_slot_free(path_symlink, version_name = basename(version_path), symlink_type = symlink_type)
 
-         # check the logs before demoting anything - if the mark fails later, the
-         # previous best is already demoted
+         # check the logs before demoting anything - if the mark fails later, we
+         # would have already demoted the previous best, leaving an incorrect log
          private$handler_prepare_logs(version_path)
 
          info <- link_resolve(path_symlink)
@@ -2548,6 +2564,10 @@ SLT <- R6::R6Class(
             )
             private$DYNAMIC$LOG$version_name <- basename(version_path)  # restore to the incoming version
          }
+
+         # a live link means that the mark will demote another version (e.g. the
+         # previous best), so assert that version's log too
+         if (info$is_link && !info$is_dangling) private$handler_prepare_logs(info$target)
 
          return(invisible(NULL))
       },

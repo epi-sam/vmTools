@@ -70,6 +70,7 @@ assert_type = function(x, type, x_name = deparse(substitute(x))) {
 #'
 #' Stops if:
 #' \itemize{
+#'  \item{x is NULL}
 #'  \item{x is not a list}
 #'  \item{x is a data.frame}
 #'  \item{x has no names}
@@ -79,21 +80,23 @@ assert_type = function(x, type, x_name = deparse(substitute(x))) {
 #' }
 #'
 #' @param x (list) List to check
+#' @param x_name (chr) Name used in error messages. Defaults to the
+#'   expression passed as `x`; wrappers forward their own so the caller's name
+#'   survives the extra call frame.
 #'
 #' @return (none) stop if assertion fails
 #'
 #' @family assertions
 #' @keywords internal
-assert_named_list = function(x){
-   if(!is.null(x)){
-      err_msg <- "x must be a named list, not vector or data.frame (list names may not be whitespace)"
-      if(!is.list(x))               stop(err_msg)
-      if(is.data.frame(x))          stop(err_msg)
-      if(is.null(names(x)))         stop(err_msg)
-      if(any(is.na(names(x))))      stop(err_msg)
-      names(x) <- trimws(names(x))
-      if(any(nchar(names(x)) == 0)) stop(err_msg)
-   }
+assert_named_list = function(x, x_name = deparse(substitute(x))){
+   # build the message first - substitute() loses the caller's name once we edit x
+   err_msg <- paste0(x_name, " must be a named list, not vector or data.frame (list names may not be whitespace)")
+   if(!is.list(x))               stop(err_msg)
+   if(is.data.frame(x))          stop(err_msg)
+   if(is.null(names(x)))         stop(err_msg)
+   if(any(is.na(names(x))))      stop(err_msg)
+   names(x) <- trimws(names(x))
+   if(any(nchar(names(x)) == 0)) stop(err_msg)
 }
 
 

@@ -15,8 +15,15 @@
   Calling `unmark()` again did not add it.
 - `mark()` and `unmark()` now check that they can write to the logs before they
   change a symlink. If not, they stop and name the log to fix.
-- If this bug left a log without its `demote_<type>` row, mark the version again
-  and then unmark it.
+- `mark()` no longer removes a version's old symlink (e.g. `latest`) when it cannot
+  log the demotion of the previous `best`. It checks that log first too.
+- `make_reports()` now lists a version log with no readable rows in
+  `report_DISCREPANCIES.csv`. Previously it ignored a blank log and could crash on
+  a garbage one.
+- The tool now writes the correct `version_path` when it rebuilds a zero-byte
+  version log. Previously the `create` row pointed to the `logs` subfolder.
+- If a failed `unmark()` left a log without its `demote_<type>` row, mark the
+  version again and then unmark it.
 
 
 
