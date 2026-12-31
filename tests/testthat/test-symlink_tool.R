@@ -454,6 +454,191 @@ test_that("Symlink names passed as version_name resolve to the real version",
              )
           })
 
+# Failed logging --------------------------------------------------------------
+
+# The tool must not change a symlink that it can't log. The header of
+# handler_prepare_logs() says why.
+
+# Damage a log, run `code`, then restore the log
+# - we damage the file because Sys.chmod() can't make a folder read-only on Windows
+# - R does not evaluate `code` until force(), so it runs while the log is damaged
+with_damaged_log <- function(fpath_log, code) {
+   log_lines <- readLines(fpath_log)
+   on.exit(writeLines(log_lines, fpath_log), add = TRUE)
+   writeLines("not a log", fpath_log)
+   return(suppressWarnings(force(code)))
+}
+
+test_that("unmark() keeps the symlink when it cannot log the demotion",
+          {
+             root_fu    <- make_test_root("slt_failed_unmark")
+             roots_fu   <- list(root_a = clean_path(root_fu, "a"))
+             central_fu <- clean_path(root_fu, "central")
+             lapply(c(unlist(roots_fu), central_fu), make_directory)
+             on.exit(unlink(root_fu, recursive = TRUE), add = TRUE)
+
+             slt_fu <- suppressMessages(suppressWarnings(
+                SLT$new(root_list = roots_fu, central_log_root = central_fu, verbose = FALSE, verbose_startup = FALSE)
+             ))
+             v1          <- "1990_01_01"
+             entry_ok    <- list(comment = "corrected")
+             path_best   <- clean_path(roots_fu[["root_a"]], "best", normalize = FALSE)
+             fpath_vlog  <- clean_path(roots_fu[["root_a"]], v1, slt_fu$return_dictionaries()$log_path)
+             fpath_clog  <- slt_fu$return_dictionaries()$LOG_CENTRAL$path
+             fpath_disc  <- clean_path(roots_fu[["root_a"]], slt_fu$return_dictionaries()$report_fnames$discrepancies)
+             last_action <- function(fpath_log) utils::tail(data.table::fread(fpath_log)$action, 1)
+             suppressMessages(slt_fu$make_new_version_folder(version_name = v1))
+             suppressMessages(slt_fu$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+
+             # --- an entry the tool rejects
+             expect_error(slt_fu$unmark(version_name = v1), regexp = "user_entry")
+             expect_error(slt_fu$unmark(version_name = v1, user_entry = list(coment = "typo")), regexp = "user_entry names")
+             expect_error(slt_fu$unmark(version_name = v1, user_entry = list(comment = c("a", "b"))), regexp = "length 1")
+             expect_error(slt_fu$unmark(version_name = v1, user_entry = list(comment = "")), regexp = "empty")
+             expect_error(slt_fu$unmark(version_name = v1, user_entry = NULL), regexp = "user_entry must be a named list")
+             expect_true(vmTools:::path_is_link(path_best))
+
+             # the corrected call logs the demotion, so there is no discrepancy to report
+             suppressMessages(slt_fu$unmark(version_name = v1, user_entry = entry_ok))
+             expect_false(vmTools:::path_is_link(path_best))
+             expect_identical(last_action(fpath_vlog), "demote_best")
+             expect_identical(last_action(fpath_clog), "demote_best")
+             expect_false(file.exists(fpath_disc))
+
+             # --- a damaged version log, then a damaged central log
+             for (fpath_log in c(fpath_vlog, fpath_clog)) {
+                suppressMessages(slt_fu$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+                with_damaged_log(fpath_log, expect_error(slt_fu$unmark(version_name = v1, user_entry = entry_ok), regexp = basename(fpath_log)))
+                expect_true(vmTools:::path_is_link(path_best))
+
+                suppressMessages(slt_fu$unmark(version_name = v1, user_entry = entry_ok))
+                expect_identical(last_action(fpath_vlog), "demote_best")
+                expect_identical(last_action(fpath_clog), "demote_best")
+             }
+
+             # --- log a dangling link in the central log only
+             suppressMessages(slt_fu$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+             unlink(clean_path(roots_fu[["root_a"]], v1), recursive = TRUE)   # by hand, behind the tool's back
+             with_damaged_log(fpath_clog, suppressMessages(expect_error(slt_fu$unmark(version_name = v1, user_entry = entry_ok), regexp = basename(fpath_clog))))
+             expect_true(vmTools:::path_is_link(path_best))
+
+             suppressMessages(slt_fu$unmark(version_name = v1, user_entry = entry_ok))
+             expect_false(vmTools:::path_is_link(path_best))
+             expect_identical(last_action(fpath_clog), "remove_dangling_best")
+          })
+
+test_that("unmark() removes every symlink of a version that has more than one",
+          {
+             root_ms  <- make_test_root("slt_many_symlinks")
+             on.exit(unlink(root_ms, recursive = TRUE), add = TRUE)
+             slt_ms   <- suppressMessages(SLT$new(root_list = list(root_a = root_ms), central_log_root = root_ms))
+             v1       <- "1990_01_01"
+             entry_ok <- list(comment = "testing two symlinks")
+             suppressMessages(slt_ms$make_new_version_folder(version_name = v1))
+             suppressMessages(slt_ms$mark_best(version_name = v1, user_entry = entry_ok))
+             vmTools:::link_create(clean_path(root_ms, v1), clean_path(root_ms, paste0("keep_", v1)))   # by hand, behind the tool's back
+
+             # mark() stops and tells the user to unmark
+             expect_error(slt_ms$mark_best(version_name = v1, user_entry = entry_ok), regexp = "unmark")
+             suppressMessages(slt_ms$unmark(version_name = v1, user_entry = entry_ok))
+             expect_identical(sum(vmTools:::link_list(root_ms)$is_link), 0L)
+          })
+
+test_that("mark() changes no symlink when it cannot log the promotion",
+          {
+             root_fm    <- make_test_root("slt_failed_mark")
+             roots_fm   <- list(root_a = clean_path(root_fm, "a"))
+             central_fm <- clean_path(root_fm, "central")
+             lapply(c(unlist(roots_fm), central_fm), make_directory)
+             on.exit(unlink(root_fm, recursive = TRUE), add = TRUE)
+
+             slt_fm <- suppressMessages(suppressWarnings(
+                SLT$new(root_list = roots_fm, central_log_root = central_fm, verbose = FALSE, verbose_startup = FALSE)
+             ))
+             v1           <- "1990_01_01"
+             v2           <- "1990_01_02"
+             fpath_vlog   <- function(version_name) clean_path(roots_fm[["root_a"]], version_name, slt_fm$return_dictionaries()$log_path)
+             fpath_clog   <- slt_fm$return_dictionaries()$LOG_CENTRAL$path
+             last_action  <- function(version_name) utils::tail(data.table::fread(fpath_vlog(version_name))$action, 1)
+             for (version_name in c(v1, v2)) suppressMessages(slt_fm$make_new_version_folder(version_name = version_name))
+             suppressMessages(slt_fm$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+             suppressMessages(slt_fm$mark_latest(version_name = v2, user_entry = list(comment = "setup")))
+
+             # --- an entry the tool rejects
+             expect_error(slt_fm$mark_best(version_name = v2, user_entry = NULL), regexp = "user_entry must be a named list")
+             expect_identical(slt_fm$roundup_best()$version_name, v1)
+
+             # damage each log the mark writes to: v2 (promoted), v1 (demoted), central
+             for (fpath_log in c(fpath_vlog(v2), fpath_vlog(v1), fpath_clog)) {
+                with_damaged_log(fpath_log, expect_error(slt_fm$mark_best(version_name = v2, user_entry = list(comment = "new best")), regexp = basename(fpath_log)))
+                expect_identical(slt_fm$roundup_best()$version_name, v1)
+                expect_identical(slt_fm$roundup_latest()$version_name, v2)
+                expect_identical(last_action(v1), "promote_best")
+                expect_identical(last_action(v2), "promote_latest")
+             }
+
+             suppressMessages(slt_fm$mark_best(version_name = v2, user_entry = list(comment = "new best")))
+             expect_identical(slt_fm$roundup_best()$version_name, v2)
+             expect_identical(last_action(v1), "demote_best")
+             expect_identical(last_action(v2), "promote_best")
+          })
+
+test_that("mark() rebuilds the previous best's empty log under that version's own name",
+          {
+             root_rl    <- make_test_root("slt_rebuilt_log")
+             on.exit(unlink(root_rl, recursive = TRUE), add = TRUE)
+             slt_rl     <- suppressMessages(SLT$new(root_list = list(root_a = root_rl), central_log_root = root_rl))
+             v1         <- "1990_01_01"
+             v2         <- "1990_01_02"
+             fpath_vlog <- clean_path(root_rl, v1, slt_rl$return_dictionaries()$log_path)
+             for (version_name in c(v1, v2)) suppressMessages(slt_rl$make_new_version_folder(version_name = version_name))
+             log_header <- readLines(fpath_vlog, n = 1)
+
+             empty_log <- list(
+                missing       = function() unlink(fpath_vlog)
+                , zero_byte   = function() file.create(fpath_vlog)
+                , header_only = function() writeLines(log_header, fpath_vlog)
+             )
+             for (log_state in names(empty_log)) {
+                suppressMessages(slt_rl$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+                empty_log[[log_state]]()
+                suppressMessages(slt_rl$mark_best(version_name = v2, user_entry = list(comment = "new best")))
+                dt_log <- data.table::fread(fpath_vlog)
+                expect_identical(dt_log$action, c("create", "demote_best"), info = log_state)
+                expect_identical(dt_log$version_name, c(v1, v1), info = log_state)
+                expect_identical(dt_log$version_path, rep(clean_path(root_rl, v1), 2), info = log_state)
+             }
+          })
+
+test_that("make_reports() lists a damaged log and does not crash",
+          {
+             root_dl  <- make_test_root("slt_damaged_log")
+             on.exit(unlink(root_dl, recursive = TRUE), add = TRUE)
+             slt_dl   <- suppressMessages(SLT$new(root_list = list(root_a = root_dl), central_log_root = root_dl))
+             v1         <- "1990_01_01"
+             fpath_vlog <- clean_path(root_dl, v1, slt_dl$return_dictionaries()$log_path)
+             fpath_disc <- clean_path(root_dl, slt_dl$return_dictionaries()$report_fnames$discrepancies)
+             suppressMessages(slt_dl$make_new_version_folder(version_name = v1))
+             suppressMessages(slt_dl$mark_best(version_name = v1, user_entry = list(comment = "setup")))
+             log_lines  <- readLines(fpath_vlog)
+
+             # name the folder each time, so the user knows which log to repair
+             damaged_logs <- list(blank = "", garbage = "not a log", garbage_with_rows = c("a,b", "1,2"))
+             for (damaged_lines in damaged_logs) {
+                writeLines(damaged_lines, fpath_vlog)
+                expect_no_error(suppressMessages(slt_dl$make_reports()))
+                expect_identical(
+                   data.table::fread(fpath_disc)[discrepancy == "log file has no readable rows", dir_name]
+                   , clean_path(root_dl, v1)
+                )
+             }
+
+             # repair the log, and the report goes away
+             writeLines(log_lines, fpath_vlog)
+             suppressMessages(slt_dl$make_reports())
+             expect_false(file.exists(fpath_disc))
+          })
+
 # Dangling links --------------------------------------------------------------
 
 # A version folder deleted by hand leaves the tool's link pointing at nothing.
@@ -494,13 +679,13 @@ test_that("unmark() removes a dangling link and records it in the central log on
              expect_identical(row$comment, sprintf("[vmTools auto] removed dangling symlink (shortcut) best pointing to missing folder %s. cleaning up", v1))
 
              # --- dangling per-version link, by version name
-             suppressMessages(slt_dl$unmark(version_name = v2, user_entry = list(comment = "")))
+             suppressMessages(slt_dl$unmark(version_name = v2, user_entry = list(comment = "cleaning up")))
              expect_false(file.exists(clean_path(root_a, paste0("keep_", v2), normalize = FALSE)))
              expect_false(dir.exists(clean_path(root_a, v2)))
              row <- last_row()
              expect_identical(row$action, "remove_dangling_keep")
              expect_identical(row$version_name, v2)
-             expect_identical(row$comment, sprintf("[vmTools auto] removed dangling symlink (shortcut) keep_%s pointing to missing folder %s.", v2, v2))
+             expect_identical(row$comment, sprintf("[vmTools auto] removed dangling symlink (shortcut) keep_%s pointing to missing folder %s. cleaning up", v2, v2))
 
              # --- by link name
              v5 <- "1990_01_05"; v6 <- "1990_01_06"
@@ -514,7 +699,7 @@ test_that("unmark() removes a dangling link and records it in the central log on
              row <- last_row()
              expect_identical(c(row$action, row$version_name), c("remove_dangling_best", v5))
              expect_false(vmTools:::path_is_link(clean_path(root_a, "best", normalize = FALSE)))
-             suppressMessages(slt_dl$unmark(version_name = paste0("keep_", v6), user_entry = list(comment = "")))
+             suppressMessages(slt_dl$unmark(version_name = paste0("keep_", v6), user_entry = list(comment = "cleaning up")))
              row <- last_row()
              expect_identical(c(row$action, row$version_name), c("remove_dangling_keep", v6))
              expect_false(dir.exists(clean_path(root_a, v6)))
@@ -533,17 +718,17 @@ test_that("unmark() removes a dangling link and records it in the central log on
                 link_resolve = function(path){ info <- link_resolve_real(path); if (info$is_link) info$target <- NA_character_; info }
                 , .package = "vmTools"
              )
-             suppressMessages(slt_dl$unmark(version_name = v3, user_entry = list(comment = "")))
+             suppressMessages(slt_dl$unmark(version_name = v3, user_entry = list(comment = "cleaning up")))
              row <- last_row()
              expect_identical(row$action, "remove_dangling_keep")
              expect_identical(row$version_name, v3)
              expect_identical(row$version_path, clean_path(root_a, v3, normalize = FALSE))
              # a dangling singleton with an unreadable target is not matched by version name (never attributed by guesswork)
-             suppressMessages(slt_dl$unmark(version_name = "1990_01_04", user_entry = list(comment = "")))
+             suppressMessages(slt_dl$unmark(version_name = "1990_01_04", user_entry = list(comment = "cleaning up")))
              expect_true(vmTools:::path_is_link(clean_path(root_a, "best", normalize = FALSE)))   # still there (file.exists follows the link, so it cannot see it)
              expect_identical(last_row()$action, "remove_dangling_keep")   # no new row
              # ... but by its own name it goes: version unknown, no hard path, link path in the comment
-             suppressMessages(slt_dl$unmark(version_name = "best", user_entry = list(comment = "")))
+             suppressMessages(slt_dl$unmark(version_name = "best", user_entry = list(comment = "cleaning up")))
              expect_false(vmTools:::path_is_link(clean_path(root_a, "best", normalize = FALSE)))
              row <- last_row()
              expect_identical(c(row$action, row$version_name), c("remove_dangling_best", "unknown"))
@@ -604,8 +789,8 @@ test_that("Dangling tool symlinks are reported and rounded up, and never counted
              expect_identical(nrow(disc), 2L)
 
              # --- cleaned up: nothing dangling, report gone; empty results are chr, never list
-             suppressMessages(slt_dr$unmark(version_name = "best", user_entry = list(comment = "")))
-             suppressMessages(slt_dr$unmark(version_name = v2, user_entry = list(comment = "")))
+             suppressMessages(slt_dr$unmark(version_name = "best", user_entry = list(comment = "cleaning up")))
+             suppressMessages(slt_dr$unmark(version_name = v2, user_entry = list(comment = "cleaning up")))
              expect_identical(nrow(slt_dr$roundup_dangling()), 0L)
              expect_identical(slt_dr$roundup_dangling()$version_name, character(0))
              expect_identical(slt_dr$roundup_dangling(return_as = "version_name"), character(0))

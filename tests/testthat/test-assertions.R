@@ -33,9 +33,13 @@ test_that("assert_type works", {
 # assert_named_list ------------------------------------------------------------------
 test_that("assert_named_list works", {
    expect_no_error(assert_named_list(list(a = 1, b = 2)))
-   expect_error(assert_named_list(1), regexp = "x must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
-   expect_error(assert_named_list(data.frame()), regexp = "x must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
-   expect_error(assert_named_list(list(1)), regexp = "x must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
+   expect_error(assert_named_list(NULL), regexp = "NULL must be a named list")
+   expect_error(assert_named_list(1), regexp = "1 must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
+   expect_error(assert_named_list(data.frame()), regexp = "data.frame\\(\\) must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
+   expect_error(assert_named_list(list(1)), regexp = "list\\(1\\) must be a named list, not vector or data.frame \\(list names may not be whitespace\\)")
+   # name the argument, not its contents
+   blank_name <- list(" " = 1)
+   expect_error(assert_named_list(blank_name), regexp = "^blank_name must be a named list")
 })
 
 # assert_dir_exists ------------------------------------------------------------
